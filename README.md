@@ -58,7 +58,7 @@ And the weather follows your weather entity:
 
 ## Devices, readings and a check sum
 
-Below the picture, **Devices and readings** opens tiles for every module and a list of every power sensor in Home Assistant. Sensors the card does not use yet are marked from 300 W (orange) and 1 kW (red), so unknown big consumers stand out. Hide sensors with ✕; the choice is saved per HA user. The check sum compares the sum of all consumers with the house consumption, so you can see how much of your usage is tracked.
+Below the picture, **Devices and readings** opens tiles for every module and a list of every power sensor in Home Assistant. Sensors the card does not use yet are marked from 300 W (orange) and 1 kW (red), so unknown big consumers stand out. With **Now** the list shows momentary power; in any other period it shows each sensor's energy in that period, from the mean power in the HA long-term statistics (sensors without statistics show –), and the marks use the average power. Hide sensors with ✕; the choice is saved per HA user. The check sum compares the sum of all consumers with the house consumption, so you can see how much of your usage is tracked.
 
 ![Tiles, sensor list and check sum](https://raw.githubusercontent.com/pfalzcraft/dynamic-energy-house-card/main/docs/tiles.jpg)
 

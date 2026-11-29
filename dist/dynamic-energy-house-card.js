@@ -1,5 +1,5 @@
 // Energy House Card · native Home Assistant dashboard component
-const ENERGY_HOUSE_VERSION = "2.2.2";
+const ENERGY_HOUSE_VERSION = "2.3.0";
 const DOCS_URL = "https://github.com/pfalzcraft/dynamic-energy-house-card";
 const TYPES = {house:"House",grid:"Grid",pv:"Solar",battery:"Battery",ev:"Vehicle",water:"Water",room:"Room",climate:"Grid CO₂",device:"Device"};
 const COLORS = {house:"#f4bd86",grid:"#a7bbf0",pv:"#f2ce72",battery:"#80dbc2",ev:"#86cfef",water:"#93d3f5",room:"#d9c6aa",climate:"#c1d2b1",device:"#e7a9d6"};
@@ -21,9 +21,10 @@ function watts(s){
 // Sources (grid, PV, storage, cars, routes) are not part of the house consumption and stay out of the sum.
 const IGNORE_KEY="energy_house_card_ignored";
 const SENSOR_SORTS={value:"Highest value",low:"Lowest value",name:"Name"};
-function powerList(states,{used,sources,ignored,sort="value",open=true,showIgnored=false}){
-  const all=Object.entries(states).filter(([id,st])=>id.startsWith("sensor.")&&["W","kW","MW"].includes(st.attributes.unit_of_measurement))
-    .map(([id,st])=>[id,st,watts(st),st.attributes.friendly_name||id]);
+const powerIds=states=>Object.keys(states).filter(id=>id.startsWith("sensor.")&&["W","kW","MW"].includes(states[id].attributes.unit_of_measurement));
+// With `energy` (kWh per sensor for a period of `hours`), the list shows energy instead of momentary power.
+function powerList(states,{used,sources,ignored,sort="value",open=true,showIgnored=false,energy=null,hours=1}){
+  const all=powerIds(states).map(id=>[id,states[id],energy?energy[id]??null:watts(states[id]),states[id].attributes.friendly_name||id]);
   const rows=all.filter(([id])=>showIgnored||!ignored.has(id)),hidden=all.length-all.filter(([id])=>!ignored.has(id)).length;
   const sum=all.filter(([id,,w])=>!ignored.has(id)&&!sources.has(id)&&w>0).reduce((t,[,,w])=>t+w,0);
   if(!all.length)return {html:"",sum};
@@ -32,12 +33,13 @@ function powerList(states,{used,sources,ignored,sort="value",open=true,showIgnor
   const head=`<button class="expand" data-sensors aria-expanded="${open}">All power sensors (${all.length-hidden}) ${open?"▴":"▾"}</button>`;
   if(!open)return {html:`<div class="sensors">${head}</div>`,sum,open};
   const sorts=Object.entries(SENSOR_SORTS).map(([k,l])=>`<button data-sort="${k}" aria-pressed="${sort===k}">${l}</button>`).join("")+(hidden?`<button data-showignored aria-pressed="${showIgnored}">Hidden (${hidden})</button>`:"");
-  return {open,sum,html:`<div class="sensors">${head}<div class="sorts">${sorts}</div>${rows.map(([id,st,w,name])=>{const off=ignored.has(id),level=off||used.has(id)||w===null?"":Math.abs(w)>=1000?"high":Math.abs(w)>=300?"raised":"";
+  return {open,sum,html:`<div class="sensors">${head}<div class="sorts">${sorts}</div>${rows.map(([id,st,w,name])=>{const off=ignored.has(id),avg=energy?w*1000/hours:w,level=off||used.has(id)||w===null?"":Math.abs(avg)>=1000?"high":Math.abs(avg)>=300?"raised":"";
     const note=sources.has(id)?" <i>· source, not in the sum</i>":used.has(id)?" <i>· in card</i>":"";
-    return `<div class="sensor ${level} ${off?"off":""}"><button data-more="${esc(id)}" title="${esc(id)}"><span>${esc(name)}${note}</span><b>${w===null?"–":(w<0?"−":"")+power(w)}</b></button><button class="hide" ${off?"data-unignore":"data-ignore"}="${esc(id)}" title="${off?"Show again":"Hide"}">${off?"↺":"✕"}</button></div>`;}).join("")}</div>`};
+    return `<div class="sensor ${level} ${off?"off":""}"><button data-more="${esc(id)}" title="${esc(id)}"><span>${esc(name)}${note}</span><b>${w===null?"–":(w<0?"−":"")+(energy?energyText(Math.abs(w)):power(w))}</b></button><button class="hide" ${off?"data-unignore":"data-ignore"}="${esc(id)}" title="${off?"Show again":"Hide"}">${off?"↺":"✕"}</button></div>`;}).join("")}</div>`};
 }
 // How much of the house consumption the listed consumers explain.
-function checkSum(sum,house){
+function checkSum(sum,house,energy=false){
+  const power=energy?energyText:watts=>scaled(Math.abs(watts),"W");
   const share=house>0?100*sum/house:null,tone=share===null?"":share>110?"high":share<80?"raised":"good";
   return `<div class="checksum ${tone}">Sum of consumers <b>${power(sum)}</b> · house consumption <b>${house===null?"–":power(house)}</b>${share===null?"":` · covered <b>${pretty(share,0)} %</b>`}<small>${share===null?"":share>110?"More than the house consumption: probably sensors counted twice (e.g. a total and its channels). Hide them.":share<80?"Part of the consumption has no sensor of its own.":"The big consumers are covered."}</small></div>`;
 }
@@ -625,6 +627,38 @@ class EnergyHouse extends HTMLElement{
       this.totals={};this.statError=true;this.draw(true);
     });
   }
+  // Energy of every power sensor in the chosen period, for the sensor list; null while "Now" is shown.
+  listEnergy(){
+    const period=this.period||this.c.period||"day";
+    if(period==="now"||this.sensorsOpen===false)return {};
+    const now=new Date(),[start,end]=periodSpan(this.span(period),now,this.h.config?.time_zone),ids=powerIds(this.h.states).sort();
+    const context=JSON.stringify([start,end<now?end:null,ids]),key=context+Math.floor(now/300000);
+    if(this.energyContext!==context)this.sensorEnergy={};
+    if(key!==this.energyKey&&ids.length&&this.h.callWS){this.energyKey=key;this.energyContext=context;this.loadSensorEnergy(ids,start,end,key)}
+    return {energy:this.sensorEnergy,hours:Math.max(1,(Math.min(end,now)-start)/3600e3)};
+  }
+  // Mean power from the long-term statistics times its time span. Long periods use days, then hours and
+  // 5-minute statistics fill in what the coarser ones do not cover yet (today, the running hour).
+  async loadSensorEnergy(ids,start,end,key){
+    const ms=v=>typeof v==="number"?v:Date.parse(v),energy={};
+    let from=start.getTime();
+    try{
+      for(const p of (end-start)/3600e3>800?["day","hour","5minute"]:["hour","5minute"]){
+        if(p==="5minute")from=Math.max(from,Date.now()-3*3600e3);
+        if(from>=Math.min(end,Date.now()))break;
+        const res=await this.h.callWS({type:"recorder/statistics_during_period",start_time:new Date(from).toISOString(),end_time:end.toISOString(),period:p,statistic_ids:ids,types:["mean"],units:{power:"W"}});
+        let covered=from;
+        for(const [id,rows] of Object.entries(res))for(const row of rows){
+          const a=ms(row.start),b=row.end!=null?ms(row.end):a+{day:864e5,hour:3600e3,"5minute":3e5}[p];
+          if(Number.isFinite(row.mean))energy[id]=(energy[id]||0)+row.mean*(b-a)/3600e6;
+          covered=Math.max(covered,b);
+        }
+        from=covered;
+      }
+    }catch(e){}
+    if(this.energyKey!==key)return;
+    this.sensorEnergy=energy;this.draw(true);
+  }
   // A water meter has no flow sensor, so "Now" shows how far the meter moved in the last minutes.
   updateFlow(){
     const meters=this.c.nodes.filter(n=>waterPeriod(n,this.h.states)&&n.entity),now=Date.now();
@@ -683,7 +717,7 @@ class EnergyHouse extends HTMLElement{
     // everything else, the car included, is a consumer in the sum.
     const feeds=new Set(c.nodes.filter(n=>["pv","grid","battery","house"].includes(n.kind)).map(n=>n.id));
     const sources=new Set([...c.nodes.filter(n=>["pv","grid","battery"].includes(n.kind)).map(n=>n.entity),...c.routes.filter(r=>feeds.has(r.from)&&feeds.has(r.to)).flatMap(r=>[r.entity,r.reverse])]);
-    const sensors=this.expanded?powerList(this.h.states,{used:new Set(ids),sources,ignored:this.ignored||new Set(),sort:this.sensorSort,open:this.sensorsOpen!==false,showIgnored:this.showIgnored}):{html:""},sensorList=sensors.html;
+    const sensors=this.expanded?powerList(this.h.states,{used:new Set(ids),sources,ignored:this.ignored||new Set(),sort:this.sensorSort,open:this.sensorsOpen!==false,showIgnored:this.showIgnored,...this.listEnergy()}):{html:""},sensorList=sensors.html;
     const key=ids.map(id=>this.h.states[id]);key.push(new Date().getHours(),this.statKey,sensorList);
     // Live updates would rebuild the date inputs and close an open picker.
     if(!force && this.root.activeElement?.dataset?.range)return;
@@ -735,7 +769,7 @@ class EnergyHouse extends HTMLElement{
     const [head,rest=""]=picture.split("<!--dyn-->"),[dyn="",tail=""]=rest.split("<!--/dyn-->"),frame=head+tail;
     // Controls of the tapped module sit right below the picture, where the tap happened.
     const mode=selected?`<section class="mode"><b>${esc(selected.name)}</b><div><button data-close>Close</button>${infoEntity(selected)?`<button data-info>More info</button>`:""}${selected.control?`<button data-control>Open control</button>`:""}${opts.map(o=>`<button data-option="${esc(o)}" ${o===control.state||this.busy?"disabled":""}>${esc(o)}</button>`).join("")}${roomButtons(selected,s,this.busy)}</div><small role="status">${esc(this.message||"")}</small></section>`:"";
-    const parts={head:`<h2>${esc(c.title)}</h2><small>${esc(weatherLine(c,s))}</small>`,tools:`${mode}${this.simButtons()}<button class="zoom-toggle" data-zoom aria-pressed="${!!this.zoom}">${this.zoom?"Whole house":"Zoom in"}</button>`,aside:`<nav class="periods" aria-label="Energy period">${periods}</nav><div class="metrics">${metric}</div>${this.statError?"<small class='note'>Statistics could not be loaded.</small>":""}`,below:`<button class="expand" data-expand aria-expanded="${!!this.expanded}">Devices and readings (${live?periodNames[period]:esc(spanLabel)}) ${this.expanded?"▴":"▾"}</button>${this.expanded?`<div class="tiles">${tiles}</div>${sensorList}${sensors.open?checkSum(sensors.sum,houseW):""}`:""}${routes?`<div class="routes">${routes}</div>`:""}`};
+    const parts={head:`<h2>${esc(c.title)}</h2><small>${esc(weatherLine(c,s))}</small>`,tools:`${mode}${this.simButtons()}<button class="zoom-toggle" data-zoom aria-pressed="${!!this.zoom}">${this.zoom?"Whole house":"Zoom in"}</button>`,aside:`<nav class="periods" aria-label="Energy period">${periods}</nav><div class="metrics">${metric}</div>${this.statError?"<small class='note'>Statistics could not be loaded.</small>":""}`,below:`<button class="expand" data-expand aria-expanded="${!!this.expanded}">Devices and readings (${live?periodNames[period]:esc(spanLabel)}) ${this.expanded?"▴":"▾"}</button>${this.expanded?`<div class="tiles">${tiles}</div>${sensorList}${sensors.open?(live?checkSum(sensors.sum,houseW):checkSum(sensors.sum,history[HOUSE],true)):""}`:""}${routes?`<div class="routes">${routes}</div>`:""}`};
     const pictureClass=`picture ${this.zoom?"zoom":""}`;
     if(!this.root.querySelector?.('[data-part="aside"]')){
       this.root.innerHTML=`<style>${css}</style><ha-card><header data-part="head">${parts.head}</header><div class="board"><div class="scene-wrap"><div class="${pictureClass}">${picture}</div><div data-part="tools">${parts.tools}</div></div><aside data-part="aside">${parts.aside}</aside></div><div data-part="below">${parts.below}</div></ha-card>`;
